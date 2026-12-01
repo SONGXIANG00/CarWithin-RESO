@@ -28,6 +28,8 @@ jobs:
             -framework UIKit \
             -framework AVFoundation \
             -framework MediaPlayer \
+            -framework QuartzCore \
+            -framework CoreGraphics \
             ResoMediaKeys.m \
             -o ResoMediaKeys.dylib
           file ResoMediaKeys.dylib
