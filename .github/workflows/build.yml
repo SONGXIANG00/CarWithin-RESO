@@ -1,0 +1,40 @@
+name: Build ResoMediaKeys dylib
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Compile ResoMediaKeys.dylib (arm64 iOS 16+)
+        run: |
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          echo "Using iPhoneOS SDK: $SDK_PATH"
+          xcrun --sdk iphoneos clang \
+            -arch arm64 \
+            -isysroot "$SDK_PATH" \
+            -mios-version-min=16.0 \
+            -fobjc-arc \
+            -dynamiclib \
+            -O2 \
+            -install_name @rpath/ResoMediaKeys.dylib \
+            -framework Foundation \
+            -framework UIKit \
+            -framework AVFoundation \
+            -framework MediaPlayer \
+            ResoMediaKeys.m \
+            -o ResoMediaKeys.dylib
+          file ResoMediaKeys.dylib
+          otool -L ResoMediaKeys.dylib
+
+      - name: Upload ResoMediaKeys.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: ResoMediaKeys-dylib
+          path: ResoMediaKeys.dylib
