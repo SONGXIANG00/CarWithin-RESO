@@ -35,11 +35,12 @@ typedef void (*NativeReceiverPressFn)(uint8_t control,
                                       void * __attribute__((swift_context)) selfPtr)
     __attribute__((swiftcall));
 
-static NSString *const kPrefEnabled    = @"reso_mk_enabled_v1";
-static NSString *const kPrefFastWheel  = @"reso_mk_fast_wheel_v2";
-static NSString *const kPrefKeyA       = @"reso_mk_key_a_v1";
-static NSString *const kPrefKeyB       = @"reso_mk_key_b_v1";
-static NSString *const kPrefKeyC       = @"reso_mk_key_c_v1";
+static NSString *const kPrefEnabled      = @"reso_mk_enabled_v1";
+static NSString *const kPrefFastWheel    = @"reso_mk_fast_wheel_v2";
+static NSString *const kPrefFlickConfirm = @"reso_mk_flick_confirm_v3";
+static NSString *const kPrefKeyA         = @"reso_mk_key_a_v1";
+static NSString *const kPrefKeyB         = @"reso_mk_key_b_v1";
+static NSString *const kPrefKeyC         = @"reso_mk_key_c_v1";
 
 static void *kResoVolumeKVOContext = &kResoVolumeKVOContext;
 
@@ -96,6 +97,9 @@ static NSData *ResoCreateSilentWAVData(void) {
 @property (nonatomic, assign) BOOL volumeObserving;
 @property (nonatomic, assign) float lastObservedVolume;
 @property (nonatomic, assign) NSTimeInterval ignoreVolumeUntil;
+@property (nonatomic, assign) int lastWheelDir;
+@property (nonatomic, assign) NSTimeInterval lastWheelTime;
+@property (nonatomic, assign) NSTimeInterval flickConfirmCooldownUntil;
 @property (nonatomic, assign) NSTimeInterval lastKeyAFireTime;
 + (instancetype)shared;
 - (void)attachToReceiverViewController:(UIViewController *)vc;
@@ -130,6 +134,9 @@ static NSData *ResoCreateSilentWAVData(void) {
         if ([ud objectForKey:kPrefFastWheel] == nil) {
             [ud setBool:YES forKey:kPrefFastWheel];
         }
+        if ([ud objectForKey:kPrefFlickConfirm] == nil) {
+            [ud setBool:YES forKey:kPrefFlickConfirm];
+        }
         if ([ud objectForKey:kPrefKeyA] == nil) {
             [ud setInteger:ResoControlActionSelect forKey:kPrefKeyA];
         }
@@ -151,7 +158,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                                                    object:nil];
 
         [self appendLog:_versionCompatible
-            ? @"RESO v2 已加载（0ms 极速滚轮 + A/B/C）"
+            ? @"RESO v3 已加载（极速滚轮 + 反向一搓确认）"
             : [NSString stringWithFormat:@"版本不匹配：%@ (%@)，已停用", shortVer, buildVer]];
     }
     return self;
@@ -194,6 +201,16 @@ static NSData *ResoCreateSilentWAVData(void) {
         [self stopFastWheelObserver];
         [self appendLog:@"已关闭极速滚轮"];
     }
+}
+
+- (BOOL)isFlickConfirmEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kPrefFlickConfirm];
+}
+
+- (void)setFlickConfirmEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kPrefFlickConfirm];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self appendLog:enabled ? @"已开启反向一搓确认" : @"已关闭反向一搓确认"];
 }
 
 - (ResoControlAction)actionForKey:(NSString *)prefKey defaultAction:(ResoControlAction)def {
@@ -259,7 +276,9 @@ static NSData *ResoCreateSilentWAVData(void) {
         NativeReceiverPressFn pressFn = (NativeReceiverPressFn)(slide + kNativeReceiverPressVMAddr);
         pressFn((uint8_t)action, receiverPtr);
 
-        [self appendLog:[NSString stringWithFormat:@"%@ → %@", source, ResoActionTitle(action)]];
+        if (source.length > 0) {
+            [self appendLog:[NSString stringWithFormat:@"%@ → %@", source, ResoActionTitle(action)]];
+        }
     };
 
     if ([NSThread isMainThread]) {
@@ -269,7 +288,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     }
 }
 
-#pragma mark - Fast 0ms Scroll Wheel (AVAudioSession.outputVolume KVO)
+#pragma mark - Fast 0ms Scroll Wheel + Flick-Back Confirm
 
 - (UISlider *)findSliderInView:(UIView *)view {
     for (UIView *sub in view.subviews) {
@@ -300,8 +319,6 @@ static NSData *ResoCreateSilentWAVData(void) {
 }
 
 - (void)recenterVolumeIfAtEdge:(float)vol {
-    // 只有音量快撞边（<= 15% 或 >= 85%）时才一次性拉回 50%，
-    // 中间区间完全不回写、不冷却，保证连续拨滚轮 0ms 零延迟！
     if (vol > 0.15f && vol < 0.85f) {
         return;
     }
@@ -370,7 +387,38 @@ static NSData *ResoCreateSilentWAVData(void) {
     }
     self.lastObservedVolume = newVol;
 
-    if (delta > 0.0f) {
+    int dir = (delta > 0.0f) ? 1 : -1;
+
+    // 反向一搓确认：0.45 秒内方向反转（上→下 或 下→上）
+    // 先把焦点拉回刚才停住的图标，80ms 后立刻发送「选择（确认）」！
+    if (self.isFlickConfirmEnabled &&
+        now >= self.flickConfirmCooldownUntil &&
+        self.lastWheelDir != 0 &&
+        dir == -self.lastWheelDir &&
+        (now - self.lastWheelTime) <= 0.45) {
+
+        self.lastWheelDir = 0;
+        self.lastWheelTime = 0;
+        self.flickConfirmCooldownUntil = now + 0.45;
+
+        // 1. 拉回原焦点
+        ResoControlAction restoreAction = (dir > 0) ? ResoControlActionKnobPrevious : ResoControlActionKnobNext;
+        [self sendControlAction:restoreAction source:@""];
+
+        // 2. 80ms 后执行确认
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            [self sendControlAction:ResoControlActionSelect source:@"滚轮一搓"];
+        });
+
+        [self recenterVolumeIfAtEdge:newVol];
+        return;
+    }
+
+    // 普通单向滚动：0ms 零延迟立刻触发
+    self.lastWheelDir = dir;
+    self.lastWheelTime = now;
+    if (dir > 0) {
         [self sendControlAction:ResoControlActionKnobPrevious source:@"滚轮▲"];
     } else {
         [self sendControlAction:ResoControlActionKnobNext source:@"滚轮▼"];
@@ -395,7 +443,7 @@ static NSData *ResoCreateSilentWAVData(void) {
         self.lastKeyAFireTime = now;
         ResoControlAction act = [self actionForKey:kPrefKeyA defaultAction:ResoControlActionSelect];
         [self sendControlAction:act source:[NSString stringWithFormat:@"A键(%@)", tag]];
-        [self ensureSilentPlaybackRunning];
+        [self ensureSilentPlaybackRunningIfNoMusic];
     };
 
     cc.togglePlayPauseCommand.enabled = YES;
@@ -422,7 +470,7 @@ static NSData *ResoCreateSilentWAVData(void) {
         if (!self || !self.isEnabled) return MPRemoteCommandHandlerStatusCommandFailed;
         ResoControlAction act = [self actionForKey:kPrefKeyB defaultAction:ResoControlActionBack];
         [self sendControlAction:act source:@"B键(上一曲)"];
-        [self ensureSilentPlaybackRunning];
+        [self ensureSilentPlaybackRunningIfNoMusic];
         return MPRemoteCommandHandlerStatusSuccess;
     }];
 
@@ -432,7 +480,7 @@ static NSData *ResoCreateSilentWAVData(void) {
         if (!self || !self.isEnabled) return MPRemoteCommandHandlerStatusCommandFailed;
         ResoControlAction act = [self actionForKey:kPrefKeyC defaultAction:ResoControlActionHome];
         [self sendControlAction:act source:@"C键(下一曲)"];
-        [self ensureSilentPlaybackRunning];
+        [self ensureSilentPlaybackRunningIfNoMusic];
         return MPRemoteCommandHandlerStatusSuccess;
     }];
 }
@@ -446,13 +494,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     cc.previousTrackCommand.enabled = YES;
     cc.nextTrackCommand.enabled = YES;
 
-    [self ensureSilentPlaybackRunning];
-
-    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = @{
-        MPMediaItemPropertyTitle: @"CarWithin · RESO 耳机控制",
-        MPMediaItemPropertyArtist: @"滚轮上下 · A确认 · B返回 · C主页",
-        MPNowPlayingInfoPropertyPlaybackRate: @(1.0),
-    };
+    [self ensureSilentPlaybackRunningIfNoMusic];
 }
 
 - (void)stopMediaSession {
@@ -468,9 +510,15 @@ static NSData *ResoCreateSilentWAVData(void) {
     [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = nil;
 }
 
-- (void)ensureSilentPlaybackRunning {
+- (void)ensureSilentPlaybackRunningIfNoMusic {
     if (!self.isEnabled) return;
     AVAudioSession *session = [AVAudioSession sharedInstance];
+    // 如果 QQ音乐 / 网易云正在播歌，不强抢音频焦点，避免打断音乐播放；
+    // 此时滚轮 E + 反向一搓确认 依然 100% 有效！
+    if (session.otherAudioPlaying) {
+        return;
+    }
+
     NSError *err = nil;
     [session setCategory:AVAudioSessionCategoryPlayback
                     mode:AVAudioSessionModeDefault
@@ -488,21 +536,26 @@ static NSData *ResoCreateSilentWAVData(void) {
     if (!self.silentPlayer.isPlaying) {
         [self.silentPlayer play];
     }
+    [MPNowPlayingInfoCenter defaultCenter].nowPlayingInfo = @{
+        MPMediaItemPropertyTitle: @"CarWithin · RESO 耳机控制",
+        MPMediaItemPropertyArtist: @"滚轮上下 · 来回一搓确认",
+        MPNowPlayingInfoPropertyPlaybackRate: @(1.0),
+    };
 }
 
 - (void)handleAudioInterruption:(NSNotification *)note {
     NSNumber *typeNum = note.userInfo[AVAudioSessionInterruptionTypeKey];
     if (typeNum.unsignedIntegerValue == AVAudioSessionInterruptionTypeEnded && self.isEnabled) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [self ensureSilentPlaybackRunning];
+            [self ensureSilentPlaybackRunningIfNoMusic];
         });
     }
 }
 
 - (void)handleAppDidBecomeActive:(NSNotification *)note {
     if (self.isEnabled) {
-        [self ensureSilentPlaybackRunning];
+        [self ensureSilentPlaybackRunningIfNoMusic];
     }
 }
 
@@ -564,7 +617,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                 CGFloat safeTop = superview.safeAreaInsets.top;
                 if (safeTop < 20) safeTop = 54;
                 f.origin.x = MAX(14, maxX);
-                f.origin.y = safeTop + 44; // 避开右上角齿轮图标
+                f.origin.y = safeTop + 44;
             } else if (f.origin.x > maxX) {
                 f.origin.x = MAX(14, maxX);
             }
@@ -593,38 +646,44 @@ static NSData *ResoCreateSilentWAVData(void) {
     ResoControlAction actB = [self actionForKey:kPrefKeyB defaultAction:ResoControlActionBack];
     ResoControlAction actC = [self actionForKey:kPrefKeyC defaultAction:ResoControlActionHome];
     BOOL fastOn = self.isFastWheelEnabled;
+    BOOL flickOn = self.isFlickConfirmEnabled;
 
     NSString *logText = self.logs.count > 0
         ? [[self.logs subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)6, self.logs.count))] componentsJoinedByString:@"\n"]
         : @"暂无按键记录";
 
     NSString *msg = [NSString stringWithFormat:
-                     @"极速滚轮（0ms 零延迟）：%@\n"
-                     @"（开启极速滚轮时，请关闭原版「启用车把按键控制」）\n"
-                     @"A 键（播放/暂停）→ %@\n"
-                     @"B 键（上一曲）→ %@\n"
-                     @"C 键（下一曲）→ %@\n\n"
+                     @"极速滚轮（0ms）：%@ · 反向一搓确认：%@\n"
+                     @"用法：单向连滚上下选；0.45秒内「上→下」或「下→上」来回一搓即确认（听歌时同样有效）\n"
+                     @"未听歌时：A→%@ · B→%@ · C→%@\n\n"
                      @"最近记录：\n%@",
-                     fastOn ? @"已开启" : @"已关闭",
+                     fastOn ? @"开" : @"关",
+                     flickOn ? @"开" : @"关",
                      ResoActionTitle(actA), ResoActionTitle(actB), ResoActionTitle(actC), logText];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v2"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v3"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     sheet.popoverPresentationController.sourceView = self.floatingButton;
     sheet.popoverPresentationController.sourceRect = self.floatingButton.bounds;
 
     BOOL on = self.isEnabled;
-    [sheet addAction:[UIAlertAction actionWithTitle:(on ? @"关闭 RESO 耳机接管（恢复切歌）" : @"开启 RESO 耳机接管")
+    [sheet addAction:[UIAlertAction actionWithTitle:(on ? @"关闭 RESO 耳机接管" : @"开启 RESO 耳机接管")
                                               style:(on ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault)
                                             handler:^(UIAlertAction *action) {
         [self setEnabled:!on];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:(fastOn ? @"关闭极速滚轮（0ms）" : @"开启极速滚轮（0ms 零延迟）")
+    [sheet addAction:[UIAlertAction actionWithTitle:(fastOn ? @"关闭极速滚轮（0ms）" : @"开启极速滚轮（0ms）")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         [self setFastWheelEnabled:!fastOn];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(flickOn ? @"关闭反向一搓确认" : @"开启反向一搓确认")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self setFlickConfirmEnabled:!flickOn];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"设置 A 键（当前：%@）", ResoActionTitle(actA)]
@@ -645,22 +704,10 @@ static NSData *ResoCreateSilentWAVData(void) {
         [self presentActionPickerForPrefKey:kPrefKeyC label:@"C 键（下一曲）"];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「下一项（↓）」"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [self sendControlAction:ResoControlActionKnobNext source:@"手动测试"];
-    }]];
-
     [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「选择（确认）」"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         [self sendControlAction:ResoControlActionSelect source:@"手动测试"];
-    }]];
-
-    [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「主页」"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [self sendControlAction:ResoControlActionHome source:@"手动测试"];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
