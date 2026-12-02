@@ -2,6 +2,8 @@
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import <MediaPlayer/MediaPlayer.h>
+#import <QuartzCore/QuartzCore.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <objc/runtime.h>
 #import <mach-o/dyld.h>
 #import <stdint.h>
@@ -33,10 +35,13 @@ typedef void (*NativeReceiverPressFn)(uint8_t control,
                                       void * __attribute__((swift_context)) selfPtr)
     __attribute__((swiftcall));
 
-static NSString *const kPrefEnabled  = @"reso_mk_enabled_v1";
-static NSString *const kPrefKeyA     = @"reso_mk_key_a_v1";
-static NSString *const kPrefKeyB     = @"reso_mk_key_b_v1";
-static NSString *const kPrefKeyC     = @"reso_mk_key_c_v1";
+static NSString *const kPrefEnabled    = @"reso_mk_enabled_v1";
+static NSString *const kPrefFastWheel  = @"reso_mk_fast_wheel_v2";
+static NSString *const kPrefKeyA       = @"reso_mk_key_a_v1";
+static NSString *const kPrefKeyB       = @"reso_mk_key_b_v1";
+static NSString *const kPrefKeyC       = @"reso_mk_key_c_v1";
+
+static void *kResoVolumeKVOContext = &kResoVolumeKVOContext;
 
 static NSString *ResoActionTitle(ResoControlAction action) {
     switch (action) {
@@ -51,7 +56,6 @@ static NSString *ResoActionTitle(ResoControlAction action) {
 }
 
 static NSData *ResoCreateSilentWAVData(void) {
-    // 1 second of 8000 Hz, 16-bit mono PCM silence (~16 KB)
     const uint32_t sampleRate = 8000;
     const uint16_t channels = 1;
     const uint16_t bitsPerSample = 16;
@@ -76,7 +80,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     [wav appendBytes:&bitsPerSample length:2];
     [wav appendBytes:"data" length:4];
     [wav appendBytes:&dataSize length:4];
-    [wav increaseLengthBy:dataSize]; // zero-filled silence
+    [wav increaseLengthBy:dataSize];
     return wav;
 }
 
@@ -84,9 +88,14 @@ static NSData *ResoCreateSilentWAVData(void) {
 @property (nonatomic, weak) UIViewController *receiverVC;
 @property (nonatomic, strong) UIButton *floatingButton;
 @property (nonatomic, strong) AVAudioPlayer *silentPlayer;
+@property (nonatomic, strong) MPVolumeView *hiddenVolumeView;
+@property (nonatomic, weak) UISlider *volumeSlider;
 @property (nonatomic, strong) NSMutableArray<NSString *> *logs;
 @property (nonatomic, assign) BOOL versionCompatible;
 @property (nonatomic, assign) BOOL commandsRegistered;
+@property (nonatomic, assign) BOOL volumeObserving;
+@property (nonatomic, assign) float lastObservedVolume;
+@property (nonatomic, assign) NSTimeInterval ignoreVolumeUntil;
 @property (nonatomic, assign) NSTimeInterval lastKeyAFireTime;
 + (instancetype)shared;
 - (void)attachToReceiverViewController:(UIViewController *)vc;
@@ -107,6 +116,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     self = [super init];
     if (self) {
         _logs = [NSMutableArray array];
+        _lastObservedVolume = -1.0f;
         NSDictionary *info = [NSBundle mainBundle].infoDictionary;
         NSString *shortVer = info[@"CFBundleShortVersionString"] ?: @"";
         NSString *buildVer = info[@"CFBundleVersion"] ?: @"";
@@ -116,6 +126,9 @@ static NSData *ResoCreateSilentWAVData(void) {
         NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
         if ([ud objectForKey:kPrefEnabled] == nil) {
             [ud setBool:YES forKey:kPrefEnabled];
+        }
+        if ([ud objectForKey:kPrefFastWheel] == nil) {
+            [ud setBool:YES forKey:kPrefFastWheel];
         }
         if ([ud objectForKey:kPrefKeyA] == nil) {
             [ud setInteger:ResoControlActionSelect forKey:kPrefKeyA];
@@ -138,8 +151,8 @@ static NSData *ResoCreateSilentWAVData(void) {
                                                    object:nil];
 
         [self appendLog:_versionCompatible
-            ? @"RESO 插件已加载（适配 1.0.88）"
-            : [NSString stringWithFormat:@"版本不匹配：%@ (%@)，已停用发送", shortVer, buildVer]];
+            ? @"RESO v2 已加载（0ms 极速滚轮 + A/B/C）"
+            : [NSString stringWithFormat:@"版本不匹配：%@ (%@)，已停用", shortVer, buildVer]];
     }
     return self;
 }
@@ -155,12 +168,32 @@ static NSData *ResoCreateSilentWAVData(void) {
     [[NSUserDefaults standardUserDefaults] synchronize];
     if (enabled) {
         [self startMediaSession];
-        [self appendLog:@"已开启 RESO 媒体键接管"];
+        if (self.isFastWheelEnabled) {
+            [self startFastWheelObserver];
+        }
+        [self appendLog:@"已开启 RESO 耳机接管"];
     } else {
+        [self stopFastWheelObserver];
         [self stopMediaSession];
-        [self appendLog:@"已关闭 RESO 媒体键接管"];
+        [self appendLog:@"已关闭 RESO 耳机接管"];
     }
     [self updateFloatingButtonAppearance];
+}
+
+- (BOOL)isFastWheelEnabled {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:kPrefFastWheel];
+}
+
+- (void)setFastWheelEnabled:(BOOL)enabled {
+    [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kPrefFastWheel];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    if (enabled && self.isEnabled) {
+        [self startFastWheelObserver];
+        [self appendLog:@"已开启极速滚轮（0ms 延迟）"];
+    } else {
+        [self stopFastWheelObserver];
+        [self appendLog:@"已关闭极速滚轮"];
+    }
 }
 
 - (ResoControlAction)actionForKey:(NSString *)prefKey defaultAction:(ResoControlAction)def {
@@ -172,7 +205,7 @@ static NSData *ResoCreateSilentWAVData(void) {
 - (void)setAction:(ResoControlAction)action forKey:(NSString *)prefKey label:(NSString *)label {
     [[NSUserDefaults standardUserDefaults] setInteger:action forKey:prefKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [self appendLog:[NSString stringWithFormat:@"%@ 已设为：%@", label, ResoActionTitle(action)]];
+    [self appendLog:[NSString stringWithFormat:@"%@ → %@", label, ResoActionTitle(action)]];
 }
 
 #pragma mark - Logging
@@ -196,36 +229,153 @@ static NSData *ResoCreateSilentWAVData(void) {
 #pragma mark - NativeReceiver.press Bridge
 
 - (void)sendControlAction:(ResoControlAction)action source:(NSString *)source {
-    if (action == ResoControlActionDisabled) {
-        [self appendLog:[NSString stringWithFormat:@"%@（已禁用）", source]];
-        return;
+    void (^work)(void) = ^{
+        if (action == ResoControlActionDisabled) {
+            [self appendLog:[NSString stringWithFormat:@"%@（已禁用）", source]];
+            return;
+        }
+        if (!self.versionCompatible) {
+            [self appendLog:@"版本不匹配，无法发送"];
+            return;
+        }
+        UIViewController *vc = self.receiverVC;
+        if (!vc) {
+            [self appendLog:[NSString stringWithFormat:@"%@：未找到主界面", source]];
+            return;
+        }
+        Ivar ivar = class_getInstanceVariable([vc class], "receiver");
+        if (!ivar) {
+            [self appendLog:[NSString stringWithFormat:@"%@：未找到 receiver", source]];
+            return;
+        }
+        ptrdiff_t offset = ivar_getOffset(ivar);
+        void *receiverPtr = *(void * const *)((const uint8_t *)(__bridge void *)vc + offset);
+        if (!receiverPtr) {
+            [self appendLog:[NSString stringWithFormat:@"%@：receiver 为空", source]];
+            return;
+        }
+
+        intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+        NativeReceiverPressFn pressFn = (NativeReceiverPressFn)(slide + kNativeReceiverPressVMAddr);
+        pressFn((uint8_t)action, receiverPtr);
+
+        [self appendLog:[NSString stringWithFormat:@"%@ → %@", source, ResoActionTitle(action)]];
+    };
+
+    if ([NSThread isMainThread]) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
     }
-    if (!self.versionCompatible) {
-        [self appendLog:@"版本不匹配，无法发送"];
-        return;
+}
+
+#pragma mark - Fast 0ms Scroll Wheel (AVAudioSession.outputVolume KVO)
+
+- (UISlider *)findSliderInView:(UIView *)view {
+    for (UIView *sub in view.subviews) {
+        if ([sub isKindOfClass:[UISlider class]]) {
+            return (UISlider *)sub;
+        }
+        UISlider *nested = [self findSliderInView:sub];
+        if (nested) return nested;
     }
+    return nil;
+}
+
+- (void)ensureVolumeSliderAttached {
     UIViewController *vc = self.receiverVC;
-    if (!vc) {
-        [self appendLog:[NSString stringWithFormat:@"%@：未找到主界面实例", source]];
+    if (!vc) return;
+    if (!self.hiddenVolumeView) {
+        MPVolumeView *vv = [[MPVolumeView alloc] initWithFrame:CGRectMake(-1000, -1000, 100, 30)];
+        vv.alpha = 0.001;
+        vv.userInteractionEnabled = NO;
+        self.hiddenVolumeView = vv;
+    }
+    if (self.hiddenVolumeView.superview != vc.view) {
+        [vc.view addSubview:self.hiddenVolumeView];
+    }
+    if (!self.volumeSlider) {
+        self.volumeSlider = [self findSliderInView:self.hiddenVolumeView];
+    }
+}
+
+- (void)recenterVolumeIfAtEdge:(float)vol {
+    // 只有音量快撞边（<= 15% 或 >= 85%）时才一次性拉回 50%，
+    // 中间区间完全不回写、不冷却，保证连续拨滚轮 0ms 零延迟！
+    if (vol > 0.15f && vol < 0.85f) {
         return;
     }
-    Ivar ivar = class_getInstanceVariable([vc class], "receiver");
-    if (!ivar) {
-        [self appendLog:[NSString stringWithFormat:@"%@：未找到 receiver 字段", source]];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self ensureVolumeSliderAttached];
+        if (!self.volumeSlider) return;
+        self.ignoreVolumeUntil = CACurrentMediaTime() + 0.25;
+        self.lastObservedVolume = 0.50f;
+        self.volumeSlider.value = 0.50f;
+        [self.volumeSlider sendActionsForControlEvents:UIControlEventValueChanged];
+    });
+}
+
+- (void)startFastWheelObserver {
+    if (self.volumeObserving) return;
+    AVAudioSession *session = [AVAudioSession sharedInstance];
+    self.lastObservedVolume = session.outputVolume;
+    [session addObserver:self
+              forKeyPath:@"outputVolume"
+                 options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
+                 context:kResoVolumeKVOContext];
+    self.volumeObserving = YES;
+    [self ensureVolumeSliderAttached];
+    if (self.lastObservedVolume <= 0.15f || self.lastObservedVolume >= 0.85f) {
+        [self recenterVolumeIfAtEdge:self.lastObservedVolume];
+    }
+}
+
+- (void)stopFastWheelObserver {
+    if (!self.volumeObserving) return;
+    @try {
+        [[AVAudioSession sharedInstance] removeObserver:self
+                                             forKeyPath:@"outputVolume"
+                                                context:kResoVolumeKVOContext];
+    } @catch (__unused NSException *e) {
+    }
+    self.volumeObserving = NO;
+}
+
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey,id> *)change
+                       context:(void *)context {
+    if (context != kResoVolumeKVOContext) {
+        [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
         return;
     }
-    ptrdiff_t offset = ivar_getOffset(ivar);
-    void *receiverPtr = *(void * const *)((const uint8_t *)(__bridge void *)vc + offset);
-    if (!receiverPtr) {
-        [self appendLog:[NSString stringWithFormat:@"%@：receiver 为空", source]];
+    if (!self.isEnabled || !self.isFastWheelEnabled) return;
+
+    float newVol = [change[NSKeyValueChangeNewKey] floatValue];
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now < self.ignoreVolumeUntil) {
+        self.lastObservedVolume = newVol;
         return;
     }
 
-    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
-    NativeReceiverPressFn pressFn = (NativeReceiverPressFn)(slide + kNativeReceiverPressVMAddr);
-    pressFn((uint8_t)action, receiverPtr);
+    float prevVol = self.lastObservedVolume;
+    if (prevVol < 0.0f) {
+        self.lastObservedVolume = newVol;
+        return;
+    }
 
-    [self appendLog:[NSString stringWithFormat:@"%@ → %@", source, ResoActionTitle(action)]];
+    float delta = newVol - prevVol;
+    if (fabsf(delta) < 0.005f) {
+        return;
+    }
+    self.lastObservedVolume = newVol;
+
+    if (delta > 0.0f) {
+        [self sendControlAction:ResoControlActionKnobPrevious source:@"滚轮▲"];
+    } else {
+        [self sendControlAction:ResoControlActionKnobNext source:@"滚轮▼"];
+    }
+    [self recenterVolumeIfAtEdge:newVol];
 }
 
 #pragma mark - Media Session & MPRemoteCommandCenter
@@ -237,12 +387,11 @@ static NSData *ResoCreateSilentWAVData(void) {
     MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
     __weak typeof(self) weakSelf = self;
 
-    // A 键（RESO 开机键单击：播放 / 暂停）
     void (^handleKeyA)(NSString *) = ^(NSString *tag) {
         __strong typeof(weakSelf) self = weakSelf;
         if (!self || !self.isEnabled) return;
         NSTimeInterval now = CACurrentMediaTime();
-        if (now - self.lastKeyAFireTime < 0.18) return; // 防抖，避免 play/toggle 重复触发
+        if (now - self.lastKeyAFireTime < 0.18) return;
         self.lastKeyAFireTime = now;
         ResoControlAction act = [self actionForKey:kPrefKeyA defaultAction:ResoControlActionSelect];
         [self sendControlAction:act source:[NSString stringWithFormat:@"A键(%@)", tag]];
@@ -267,7 +416,6 @@ static NSData *ResoCreateSilentWAVData(void) {
         return MPRemoteCommandHandlerStatusSuccess;
     }];
 
-    // B 键（RESO 上方键单击：上一曲）
     cc.previousTrackCommand.enabled = YES;
     [cc.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
         __strong typeof(weakSelf) self = weakSelf;
@@ -278,7 +426,6 @@ static NSData *ResoCreateSilentWAVData(void) {
         return MPRemoteCommandHandlerStatusSuccess;
     }];
 
-    // C 键（RESO 下方键单击：下一曲）
     cc.nextTrackCommand.enabled = YES;
     [cc.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *event) {
         __strong typeof(weakSelf) self = weakSelf;
@@ -325,7 +472,6 @@ static NSData *ResoCreateSilentWAVData(void) {
     if (!self.isEnabled) return;
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    // 不加 MixWithOthers，才能让 iOS 把蓝牙耳机的 A/B/C 媒体键稳定路由给 CarWithin
     [session setCategory:AVAudioSessionCategoryPlayback
                     mode:AVAudioSessionModeDefault
                  options:AVAudioSessionCategoryOptionAllowBluetoothA2DP
@@ -366,6 +512,9 @@ static NSData *ResoCreateSilentWAVData(void) {
     self.receiverVC = vc;
     if (self.isEnabled) {
         [self startMediaSession];
+        if (self.isFastWheelEnabled) {
+            [self startFastWheelObserver];
+        }
     }
     if (!self.floatingButton) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -373,39 +522,53 @@ static NSData *ResoCreateSilentWAVData(void) {
         btn.layer.cornerRadius = 16;
         btn.layer.borderWidth = 1.0;
         btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.25].CGColor;
-        btn.contentEdgeInsets = UIEdgeInsetsMake(6, 12, 6, 12);
+        btn.contentEdgeInsets = UIEdgeInsetsMake(6, 10, 6, 10);
         [btn addTarget:self action:@selector(showSettingsMenu) forControlEvents:UIControlEventTouchUpInside];
 
         UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handlePan:)];
         [btn addGestureRecognizer:pan];
 
         self.floatingButton = btn;
-        [self updateFloatingButtonAppearance];
     }
     if (self.floatingButton.superview != vc.view) {
         [vc.view addSubview:self.floatingButton];
-        [self.floatingButton sizeToFit];
-        CGFloat safeTop = vc.view.safeAreaInsets.top;
-        if (safeTop < 20) safeTop = 54;
-        CGFloat x = vc.view.bounds.size.width - self.floatingButton.bounds.size.width - 14;
-        self.floatingButton.frame = CGRectMake(MAX(14, x), safeTop + 6,
-                                               self.floatingButton.bounds.size.width, 32);
+        [self updateFloatingButtonAppearanceAndPosition:YES];
+    } else {
+        [self updateFloatingButtonAppearance];
     }
     [vc.view bringSubviewToFront:self.floatingButton];
 }
 
 - (void)updateFloatingButtonAppearance {
+    [self updateFloatingButtonAppearanceAndPosition:NO];
+}
+
+- (void)updateFloatingButtonAppearanceAndPosition:(BOOL)reposition {
     dispatch_async(dispatch_get_main_queue(), ^{
         BOOL on = self.isEnabled;
         [self.floatingButton setTitle:(on ? @"🎧 RESO 开" : @"🎧 RESO 关")
                              forState:UIControlStateNormal];
         [self.floatingButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
         self.floatingButton.backgroundColor = on
-            ? [UIColor colorWithRed:0.08 green:0.55 blue:0.35 alpha:0.88]
-            : [UIColor colorWithWhite:0.22 alpha:0.82];
+            ? [UIColor colorWithRed:0.08 green:0.55 blue:0.35 alpha:0.90]
+            : [UIColor colorWithWhite:0.22 alpha:0.84];
         [self.floatingButton sizeToFit];
+
+        UIView *superview = self.floatingButton.superview;
         CGRect f = self.floatingButton.frame;
+        f.size.width += 4;
         f.size.height = 32;
+        if (superview) {
+            CGFloat maxX = superview.bounds.size.width - f.size.width - 14;
+            if (reposition) {
+                CGFloat safeTop = superview.safeAreaInsets.top;
+                if (safeTop < 20) safeTop = 54;
+                f.origin.x = MAX(14, maxX);
+                f.origin.y = safeTop + 44; // 避开右上角齿轮图标
+            } else if (f.origin.x > maxX) {
+                f.origin.x = MAX(14, maxX);
+            }
+        }
         self.floatingButton.frame = f;
     });
 }
@@ -429,30 +592,39 @@ static NSData *ResoCreateSilentWAVData(void) {
     ResoControlAction actA = [self actionForKey:kPrefKeyA defaultAction:ResoControlActionSelect];
     ResoControlAction actB = [self actionForKey:kPrefKeyB defaultAction:ResoControlActionBack];
     ResoControlAction actC = [self actionForKey:kPrefKeyC defaultAction:ResoControlActionHome];
+    BOOL fastOn = self.isFastWheelEnabled;
 
     NSString *logText = self.logs.count > 0
         ? [[self.logs subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)6, self.logs.count))] componentsJoinedByString:@"\n"]
         : @"暂无按键记录";
 
     NSString *msg = [NSString stringWithFormat:
-                     @"滚轮 E：由原版「车把按键」控制上下\n"
+                     @"极速滚轮（0ms 零延迟）：%@\n"
+                     @"（开启极速滚轮时，请关闭原版「启用车把按键控制」）\n"
                      @"A 键（播放/暂停）→ %@\n"
                      @"B 键（上一曲）→ %@\n"
                      @"C 键（下一曲）→ %@\n\n"
                      @"最近记录：\n%@",
+                     fastOn ? @"已开启" : @"已关闭",
                      ResoActionTitle(actA), ResoActionTitle(actB), ResoActionTitle(actC), logText];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v2"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     sheet.popoverPresentationController.sourceView = self.floatingButton;
     sheet.popoverPresentationController.sourceRect = self.floatingButton.bounds;
 
     BOOL on = self.isEnabled;
-    [sheet addAction:[UIAlertAction actionWithTitle:(on ? @"关闭 RESO 媒体键接管（恢复切歌）" : @"开启 RESO 媒体键接管")
+    [sheet addAction:[UIAlertAction actionWithTitle:(on ? @"关闭 RESO 耳机接管（恢复切歌）" : @"开启 RESO 耳机接管")
                                               style:(on ? UIAlertActionStyleDestructive : UIAlertActionStyleDefault)
                                             handler:^(UIAlertAction *action) {
         [self setEnabled:!on];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(fastOn ? @"关闭极速滚轮（0ms）" : @"开启极速滚轮（0ms 零延迟）")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self setFastWheelEnabled:!fastOn];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"设置 A 键（当前：%@）", ResoActionTitle(actA)]
@@ -473,10 +645,22 @@ static NSData *ResoCreateSilentWAVData(void) {
         [self presentActionPickerForPrefKey:kPrefKeyC label:@"C 键（下一曲）"];
     }]];
 
+    [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「下一项（↓）」"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self sendControlAction:ResoControlActionKnobNext source:@"手动测试"];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「选择（确认）」"
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         [self sendControlAction:ResoControlActionSelect source:@"手动测试"];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「主页」"
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self sendControlAction:ResoControlActionHome source:@"手动测试"];
     }]];
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
