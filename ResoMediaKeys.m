@@ -35,12 +35,13 @@ typedef void (*NativeReceiverPressFn)(uint8_t control,
                                       void * __attribute__((swift_context)) selfPtr)
     __attribute__((swiftcall));
 
-static NSString *const kPrefEnabled      = @"reso_mk_enabled_v1";
-static NSString *const kPrefFastWheel    = @"reso_mk_fast_wheel_v2";
-static NSString *const kPrefFlickConfirm = @"reso_mk_flick_confirm_v3";
-static NSString *const kPrefKeyA         = @"reso_mk_key_a_v1";
-static NSString *const kPrefKeyB         = @"reso_mk_key_b_v1";
-static NSString *const kPrefKeyC         = @"reso_mk_key_c_v1";
+static NSString *const kPrefEnabled        = @"reso_mk_enabled_v1";
+static NSString *const kPrefFastWheel      = @"reso_mk_fast_wheel_v2";
+static NSString *const kPrefFlickConfirm   = @"reso_mk_flick_confirm_v3";
+static NSString *const kPrefTargetVolume   = @"reso_mk_target_vol_v4";
+static NSString *const kPrefKeyA           = @"reso_mk_key_a_v1";
+static NSString *const kPrefKeyB           = @"reso_mk_key_b_v1";
+static NSString *const kPrefKeyC           = @"reso_mk_key_c_v1";
 
 static void *kResoVolumeKVOContext = &kResoVolumeKVOContext;
 
@@ -137,6 +138,9 @@ static NSData *ResoCreateSilentWAVData(void) {
         if ([ud objectForKey:kPrefFlickConfirm] == nil) {
             [ud setBool:YES forKey:kPrefFlickConfirm];
         }
+        if ([ud objectForKey:kPrefTargetVolume] == nil) {
+            [ud setInteger:50 forKey:kPrefTargetVolume];
+        }
         if ([ud objectForKey:kPrefKeyA] == nil) {
             [ud setInteger:ResoControlActionSelect forKey:kPrefKeyA];
         }
@@ -158,7 +162,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                                                    object:nil];
 
         [self appendLog:_versionCompatible
-            ? @"RESO v3.1 已加载（极速滚轮 + 反向一搓确认）"
+            ? @"RESO v4 已加载（瞬时回弹恒定音量 + 一搓确认）"
             : [NSString stringWithFormat:@"版本不匹配：%@ (%@)，已停用", shortVer, buildVer]];
     }
     return self;
@@ -196,10 +200,10 @@ static NSData *ResoCreateSilentWAVData(void) {
     [[NSUserDefaults standardUserDefaults] synchronize];
     if (enabled && self.isEnabled) {
         [self startFastWheelObserver];
-        [self appendLog:@"已开启极速滚轮（0ms 延迟）"];
+        [self appendLog:@"已开启极速滚轮（瞬时回弹）"];
     } else {
         [self stopFastWheelObserver];
-        [self appendLog:@"已关闭极速滚轮"];
+        [self appendLog:@"已关闭极速滚轮（滚轮恢复调音量）"];
     }
 }
 
@@ -211,6 +215,21 @@ static NSData *ResoCreateSilentWAVData(void) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kPrefFlickConfirm];
     [[NSUserDefaults standardUserDefaults] synchronize];
     [self appendLog:enabled ? @"已开启反向一搓确认" : @"已关闭反向一搓确认"];
+}
+
+- (NSInteger)targetVolumePercent {
+    NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kPrefTargetVolume];
+    if (v < 20 || v > 80) return 50;
+    return v;
+}
+
+- (void)setTargetVolumePercent:(NSInteger)percent {
+    if (percent < 20) percent = 20;
+    if (percent > 80) percent = 80;
+    [[NSUserDefaults standardUserDefaults] setInteger:percent forKey:kPrefTargetVolume];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self appendLog:[NSString stringWithFormat:@"目标音量已设为 %ld%%", (long)percent]];
+    [self snapBackToTargetVolume];
 }
 
 - (ResoControlAction)actionForKey:(NSString *)prefKey defaultAction:(ResoControlAction)def {
@@ -288,7 +307,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     }
 }
 
-#pragma mark - Fast 0ms Scroll Wheel + Flick-Back Confirm
+#pragma mark - Fast Scroll Wheel (Instant Snap-Back + 200ms Short Cooldown + Flick-Back Confirm)
 
 - (UISlider *)findSliderInView:(UIView *)view {
     for (UIView *sub in view.subviews) {
@@ -318,16 +337,15 @@ static NSData *ResoCreateSilentWAVData(void) {
     }
 }
 
-- (void)recenterVolumeIfAtEdge:(float)vol {
-    if (vol > 0.15f && vol < 0.85f) {
-        return;
-    }
+- (void)snapBackToTargetVolume {
+    float target = (float)[self targetVolumePercent] / 100.0f;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self ensureVolumeSliderAttached];
         if (!self.volumeSlider) return;
-        self.ignoreVolumeUntil = CACurrentMediaTime() + 0.25;
-        self.lastObservedVolume = 0.50f;
-        self.volumeSlider.value = 0.50f;
+        // 瞬时把音量弹回预设舒适值，仅屏蔽 200ms 防止自身回写被误判（比原版 1000ms 快 5 倍）
+        self.ignoreVolumeUntil = CACurrentMediaTime() + 0.20;
+        self.lastObservedVolume = target;
+        self.volumeSlider.value = target;
         [self.volumeSlider sendActionsForControlEvents:UIControlEventValueChanged];
     });
 }
@@ -341,11 +359,15 @@ static NSData *ResoCreateSilentWAVData(void) {
                  options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
                  context:kResoVolumeKVOContext];
     self.volumeObserving = YES;
-    [self appendLog:[NSString stringWithFormat:@"极速滚轮已激活（当前音量 %.0f%%）", self.lastObservedVolume * 100.0f]];
+    [self appendLog:[NSString stringWithFormat:@"极速滚轮已激活（锁定目标 %ld%%）", (long)[self targetVolumePercent]]];
     [self ensureVolumeSliderAttached];
-    if (self.lastObservedVolume <= 0.15f || self.lastObservedVolume >= 0.85f) {
-        [self recenterVolumeIfAtEdge:self.lastObservedVolume];
-    }
+    // 延迟一点点等 MPVolumeView 子视图就绪后把音量归位到目标值
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (self.isEnabled && self.isFastWheelEnabled) {
+            [self snapBackToTargetVolume];
+        }
+    });
 }
 
 - (void)stopFastWheelObserver {
@@ -376,13 +398,9 @@ static NSData *ResoCreateSilentWAVData(void) {
         return;
     }
 
-    float prevVol = self.lastObservedVolume;
-    if (prevVol < 0.0f) {
-        self.lastObservedVolume = newVol;
-        return;
-    }
-
-    float delta = newVol - prevVol;
+    float target = (float)[self targetVolumePercent] / 100.0f;
+    float baseVol = (self.lastObservedVolume >= 0.0f) ? self.lastObservedVolume : target;
+    float delta = newVol - baseVol;
     if (fabsf(delta) < 0.005f) {
         return;
     }
@@ -390,13 +408,12 @@ static NSData *ResoCreateSilentWAVData(void) {
 
     int dir = (delta > 0.0f) ? 1 : -1;
 
-    // 反向一搓确认：0.45 秒内方向反转（上→下 或 下→上）
-    // 先把焦点拉回刚才停住的图标，80ms 后立刻发送「选择（确认）」！
+    // 反向一搓确认：0.55 秒内方向反转（上→下 或 下→上，兼容 200ms 回弹冷却）
     if (self.isFlickConfirmEnabled &&
         now >= self.flickConfirmCooldownUntil &&
         self.lastWheelDir != 0 &&
         dir == -self.lastWheelDir &&
-        (now - self.lastWheelTime) <= 0.45) {
+        (now - self.lastWheelTime) <= 0.55) {
 
         self.lastWheelDir = 0;
         self.lastWheelTime = 0;
@@ -412,11 +429,12 @@ static NSData *ResoCreateSilentWAVData(void) {
             [self sendControlAction:ResoControlActionSelect source:@"滚轮一搓"];
         });
 
-        [self recenterVolumeIfAtEdge:newVol];
+        // 3. 瞬时弹回目标音量，保证听歌音量恒定
+        [self snapBackToTargetVolume];
         return;
     }
 
-    // 普通单向滚动：0ms 零延迟立刻触发
+    // 普通单向滚动：0ms 立刻触发 + 瞬时弹回目标音量（200ms 短冷却）
     self.lastWheelDir = dir;
     self.lastWheelTime = now;
     if (dir > 0) {
@@ -424,7 +442,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     } else {
         [self sendControlAction:ResoControlActionKnobNext source:@"滚轮▼"];
     }
-    [self recenterVolumeIfAtEdge:newVol];
+    [self snapBackToTargetVolume];
 }
 
 #pragma mark - Media Session & MPRemoteCommandCenter
@@ -514,21 +532,16 @@ static NSData *ResoCreateSilentWAVData(void) {
 - (void)ensureSilentPlaybackRunningIfNoMusic {
     if (!self.isEnabled) return;
     AVAudioSession *session = [AVAudioSession sharedInstance];
-    // 如果 QQ音乐 / 网易云正在播歌，不强抢音频焦点，避免打断音乐播放；
-    // 此时滚轮 E + 反向一搓确认 依然 100% 有效！
+    // 如果 QQ音乐 / 网易云正在播歌，不抢焦点、不打断音乐
     if (session.otherAudioPlaying) {
         return;
     }
 
     NSError *err = nil;
-    // AVAudioSessionCategoryPlayback 默认支持蓝牙 A2DP；传入 AllowBluetoothA2DP 会导致 iOS 返回 paramErr(-50)
     [session setCategory:AVAudioSessionCategoryPlayback
                     mode:AVAudioSessionModeDefault
                  options:0
                    error:&err];
-    if (err) {
-        [self appendLog:[NSString stringWithFormat:@"音频会话错误：%ld", (long)err.code]];
-    }
     err = nil;
     [session setActive:YES error:&err];
 
@@ -653,21 +666,22 @@ static NSData *ResoCreateSilentWAVData(void) {
     ResoControlAction actC = [self actionForKey:kPrefKeyC defaultAction:ResoControlActionHome];
     BOOL fastOn = self.isFastWheelEnabled;
     BOOL flickOn = self.isFlickConfirmEnabled;
+    NSInteger targetVol = [self targetVolumePercent];
 
     NSString *logText = self.logs.count > 0
         ? [[self.logs subarrayWithRange:NSMakeRange(0, MIN((NSUInteger)6, self.logs.count))] componentsJoinedByString:@"\n"]
         : @"暂无按键记录";
 
     NSString *msg = [NSString stringWithFormat:
-                     @"极速滚轮（0ms）：%@ · 反向一搓确认：%@\n"
-                     @"用法：单向连滚上下选；0.45秒内「上→下」或「下→上」来回一搓即确认（听歌时同样有效）\n"
+                     @"极速滚轮：%@（恒定音量 %ld%%，200ms 短冷却）\n"
+                     @"反向一搓确认：%@（0.55秒内上→下/下→上即确认）\n"
                      @"未听歌时：A→%@ · B→%@ · C→%@\n\n"
                      @"最近记录：\n%@",
-                     fastOn ? @"开" : @"关",
+                     fastOn ? @"开" : @"关", (long)targetVol,
                      flickOn ? @"开" : @"关",
                      ResoActionTitle(actA), ResoActionTitle(actB), ResoActionTitle(actC), logText];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v3.1"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v4"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     sheet.popoverPresentationController.sourceView = self.floatingButton;
@@ -680,7 +694,13 @@ static NSData *ResoCreateSilentWAVData(void) {
         [self setEnabled:!on];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:(fastOn ? @"关闭极速滚轮（0ms）" : @"开启极速滚轮（0ms）")
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"设置恒定音量（当前：%ld%%）", (long)targetVol]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self presentVolumePicker];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:(fastOn ? @"关闭极速滚轮（恢复滚轮调音量）" : @"开启极速滚轮（恒定音量）")
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
         [self setFastWheelEnabled:!fastOn];
@@ -710,14 +730,27 @@ static NSData *ResoCreateSilentWAVData(void) {
         [self presentActionPickerForPrefKey:kPrefKeyC label:@"C 键（下一曲）"];
     }]];
 
-    [sheet addAction:[UIAlertAction actionWithTitle:@"测试发送「选择（确认）」"
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(UIAlertAction *action) {
-        [self sendControlAction:ResoControlActionSelect source:@"手动测试"];
-    }]];
-
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentVolumePicker {
+    UIViewController *vc = self.receiverVC;
+    if (!vc) return;
+    UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"选择骑行恒定音量"
+                                                                    message:@"拨滚轮后音量会瞬间弹回此值，避免听歌忽大忽小"
+                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+    picker.popoverPresentationController.sourceView = self.floatingButton;
+    picker.popoverPresentationController.sourceRect = self.floatingButton.bounds;
+    for (NSNumber *pct in @[@30, @40, @50, @60, @70, @80]) {
+        [picker addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%ld%%", (long)pct.integerValue]
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction *action) {
+            [self setTargetVolumePercent:pct.integerValue];
+        }]];
+    }
+    [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)presentActionPickerForPrefKey:(NSString *)prefKey label:(NSString *)label {
