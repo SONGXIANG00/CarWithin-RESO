@@ -38,6 +38,7 @@ typedef void (*NativeReceiverPressFn)(uint8_t control,
 static NSString *const kPrefEnabled        = @"reso_mk_enabled_v1";
 static NSString *const kPrefFastWheel      = @"reso_mk_fast_wheel_v2";
 static NSString *const kPrefFlickConfirm   = @"reso_mk_flick_confirm_v3";
+static NSString *const kPrefFlickWindowMs  = @"reso_mk_flick_win_ms_v41";
 static NSString *const kPrefTargetVolume   = @"reso_mk_target_vol_v4";
 static NSString *const kPrefKeyA           = @"reso_mk_key_a_v1";
 static NSString *const kPrefKeyB           = @"reso_mk_key_b_v1";
@@ -138,6 +139,9 @@ static NSData *ResoCreateSilentWAVData(void) {
         if ([ud objectForKey:kPrefFlickConfirm] == nil) {
             [ud setBool:YES forKey:kPrefFlickConfirm];
         }
+        if ([ud objectForKey:kPrefFlickWindowMs] == nil) {
+            [ud setInteger:1500 forKey:kPrefFlickWindowMs];
+        }
         if ([ud objectForKey:kPrefTargetVolume] == nil) {
             [ud setInteger:50 forKey:kPrefTargetVolume];
         }
@@ -162,7 +166,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                                                    object:nil];
 
         [self appendLog:_versionCompatible
-            ? @"RESO v4 已加载（瞬时回弹恒定音量 + 一搓确认）"
+            ? @"RESO v4.1 已加载（1.5秒反向一搓确认）"
             : [NSString stringWithFormat:@"版本不匹配：%@ (%@)，已停用", shortVer, buildVer]];
     }
     return self;
@@ -217,6 +221,18 @@ static NSData *ResoCreateSilentWAVData(void) {
     [self appendLog:enabled ? @"已开启反向一搓确认" : @"已关闭反向一搓确认"];
 }
 
+- (NSInteger)flickWindowMs {
+    NSInteger ms = [[NSUserDefaults standardUserDefaults] integerForKey:kPrefFlickWindowMs];
+    if (ms < 500 || ms > 3000) return 1500;
+    return ms;
+}
+
+- (void)setFlickWindowMs:(NSInteger)ms {
+    [[NSUserDefaults standardUserDefaults] setInteger:ms forKey:kPrefFlickWindowMs];
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    [self appendLog:[NSString stringWithFormat:@"一搓确认窗口已设为 %.1f 秒", ms / 1000.0]];
+}
+
 - (NSInteger)targetVolumePercent {
     NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kPrefTargetVolume];
     if (v < 20 || v > 80) return 50;
@@ -251,7 +267,7 @@ static NSData *ResoCreateSilentWAVData(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         fmt = [[NSDateFormatter alloc] init];
-        fmt.dateFormat = @"HH:mm:ss";
+        fmt.dateFormat = @"HH:mm:ss.S";
     });
     NSString *line = [NSString stringWithFormat:@"%@  %@", [fmt stringFromDate:[NSDate date]], message];
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -408,16 +424,18 @@ static NSData *ResoCreateSilentWAVData(void) {
 
     int dir = (delta > 0.0f) ? 1 : -1;
 
-    // 反向一搓确认：0.55 秒内方向反转（上→下 或 下→上，兼容 200ms 回弹冷却）
+    // 反向一搓确认：RESO 滚轮发包间隔约 0.8~1.1 秒，默认窗口 1.5 秒（可调）
+    double flickWinSec = (double)[self flickWindowMs] / 1000.0;
     if (self.isFlickConfirmEnabled &&
         now >= self.flickConfirmCooldownUntil &&
         self.lastWheelDir != 0 &&
         dir == -self.lastWheelDir &&
-        (now - self.lastWheelTime) <= 0.55) {
+        (now - self.lastWheelTime) <= flickWinSec) {
 
+        int gapMs = (int)((now - self.lastWheelTime) * 1000.0);
         self.lastWheelDir = 0;
         self.lastWheelTime = 0;
-        self.flickConfirmCooldownUntil = now + 0.45;
+        self.flickConfirmCooldownUntil = now + 0.50;
 
         // 1. 拉回原焦点
         ResoControlAction restoreAction = (dir > 0) ? ResoControlActionKnobPrevious : ResoControlActionKnobNext;
@@ -426,7 +444,8 @@ static NSData *ResoCreateSilentWAVData(void) {
         // 2. 80ms 后执行确认
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.08 * NSEC_PER_SEC)),
                        dispatch_get_main_queue(), ^{
-            [self sendControlAction:ResoControlActionSelect source:@"滚轮一搓"];
+            [self sendControlAction:ResoControlActionSelect
+                             source:[NSString stringWithFormat:@"滚轮一搓(%dms)", gapMs]];
         });
 
         // 3. 瞬时弹回目标音量，保证听歌音量恒定
@@ -673,15 +692,15 @@ static NSData *ResoCreateSilentWAVData(void) {
         : @"暂无按键记录";
 
     NSString *msg = [NSString stringWithFormat:
-                     @"极速滚轮：%@（恒定音量 %ld%%，200ms 短冷却）\n"
-                     @"反向一搓确认：%@（0.55秒内上→下/下→上即确认）\n"
+                     @"极速滚轮：%@（恒定音量 %ld%%）\n"
+                     @"反向一搓确认：%@（%.1f秒内上→下/下→上即确认）\n"
                      @"未听歌时：A→%@ · B→%@ · C→%@\n\n"
                      @"最近记录：\n%@",
                      fastOn ? @"开" : @"关", (long)targetVol,
-                     flickOn ? @"开" : @"关",
+                     flickOn ? @"开" : @"关", [self flickWindowMs] / 1000.0,
                      ResoActionTitle(actA), ResoActionTitle(actB), ResoActionTitle(actC), logText];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v4"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v4.1"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     sheet.popoverPresentationController.sourceView = self.floatingButton;
@@ -712,6 +731,12 @@ static NSData *ResoCreateSilentWAVData(void) {
         [self setFlickConfirmEnabled:!flickOn];
     }]];
 
+    [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"设置一搓确认窗口（当前：%.1f秒）", [self flickWindowMs] / 1000.0]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        [self presentFlickWindowPicker];
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"设置 A 键（当前：%@）", ResoActionTitle(actA)]
                                               style:UIAlertActionStyleDefault
                                             handler:^(UIAlertAction *action) {
@@ -732,6 +757,25 @@ static NSData *ResoCreateSilentWAVData(void) {
 
     [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [vc presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentFlickWindowPicker {
+    UIViewController *vc = self.receiverVC;
+    if (!vc) return;
+    UIAlertController *picker = [UIAlertController alertControllerWithTitle:@"反向一搓确认时间窗口"
+                                                                    message:@"两次反方向滚轮间隔小于此时间即触发确认"
+                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+    picker.popoverPresentationController.sourceView = self.floatingButton;
+    picker.popoverPresentationController.sourceRect = self.floatingButton.bounds;
+    for (NSNumber *ms in @[@1000, @1500, @2000, @2500]) {
+        [picker addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"%.1f 秒", ms.integerValue / 1000.0]
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(UIAlertAction *action) {
+            [self setFlickWindowMs:ms.integerValue];
+        }]];
+    }
+    [picker addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [vc presentViewController:picker animated:YES completion:nil];
 }
 
 - (void)presentVolumePicker {
