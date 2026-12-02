@@ -158,7 +158,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                                                    object:nil];
 
         [self appendLog:_versionCompatible
-            ? @"RESO v3 已加载（极速滚轮 + 反向一搓确认）"
+            ? @"RESO v3.1 已加载（极速滚轮 + 反向一搓确认）"
             : [NSString stringWithFormat:@"版本不匹配：%@ (%@)，已停用", shortVer, buildVer]];
     }
     return self;
@@ -341,6 +341,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                  options:NSKeyValueObservingOptionNew | NSKeyValueObservingOptionOld
                  context:kResoVolumeKVOContext];
     self.volumeObserving = YES;
+    [self appendLog:[NSString stringWithFormat:@"极速滚轮已激活（当前音量 %.0f%%）", self.lastObservedVolume * 100.0f]];
     [self ensureVolumeSliderAttached];
     if (self.lastObservedVolume <= 0.15f || self.lastObservedVolume >= 0.85f) {
         [self recenterVolumeIfAtEdge:self.lastObservedVolume];
@@ -520,10 +521,15 @@ static NSData *ResoCreateSilentWAVData(void) {
     }
 
     NSError *err = nil;
+    // AVAudioSessionCategoryPlayback 默认支持蓝牙 A2DP；传入 AllowBluetoothA2DP 会导致 iOS 返回 paramErr(-50)
     [session setCategory:AVAudioSessionCategoryPlayback
                     mode:AVAudioSessionModeDefault
-                 options:AVAudioSessionCategoryOptionAllowBluetoothA2DP
+                 options:0
                    error:&err];
+    if (err) {
+        [self appendLog:[NSString stringWithFormat:@"音频会话错误：%ld", (long)err.code]];
+    }
+    err = nil;
     [session setActive:YES error:&err];
 
     if (!self.silentPlayer) {
@@ -661,7 +667,7 @@ static NSData *ResoCreateSilentWAVData(void) {
                      flickOn ? @"开" : @"关",
                      ResoActionTitle(actA), ResoActionTitle(actB), ResoActionTitle(actC), logText];
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v3"
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"RESO Pro 耳机按键 v3.1"
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     sheet.popoverPresentationController.sourceView = self.floatingButton;
